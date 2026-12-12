@@ -74,6 +74,8 @@ export class DlnaControlPoint {
   private avTransportEventUrl?: string;
   private renderingControlEventUrl?: string;
   private eventDiscoveryStarted = false;
+  /** The device description, read once when only a control URL was given; see `describeDevice`. */
+  private descriptionLookup?: Promise<DlnaEndpointInfo | null>;
 
   constructor(opts: DlnaControlPointOptions = {}) {
     this.log = opts.logger;
@@ -200,7 +202,16 @@ export class DlnaControlPoint {
     if (this.sinkContentTypes !== undefined) {
       return this.sinkContentTypes;
     }
-    if (!(await this.ensureEndpoints()) || !this.connectionManagerUrl) {
+    if (!(await this.ensureEndpoints())) {
+      this.log?.debug?.('no ConnectionManager endpoint; sink formats unknown', { host: this.host });
+      return null;
+    }
+    // A control URL given by hand skips discovery, so the ConnectionManager address is only in the
+    // device description. Read it here rather than answer "unknown" for a renderer that would say.
+    if (!this.connectionManagerUrl && this.controlUrl && this.host) {
+      await this.describeDevice().catch(() => null);
+    }
+    if (!this.connectionManagerUrl) {
       this.log?.debug?.('no ConnectionManager endpoint; sink formats unknown', { host: this.host });
       return null;
     }
@@ -321,7 +332,7 @@ export class DlnaControlPoint {
    */
   private async resolveEventEndpoints(): Promise<void> {
     try {
-      const info = await resolveDlnaEndpoints({ host: this.host, logger: this.log });
+      const info = await this.describeDevice();
       if (info?.avTransportEventUrl || info?.renderingControlEventUrl) {
         if (info.avTransportEventUrl) {
           this.avTransportEventUrl = info.avTransportEventUrl;
@@ -336,6 +347,32 @@ export class DlnaControlPoint {
         message: err instanceof Error ? err.message : String(err),
       });
     }
+  }
+
+  /**
+   * Read the device description once, when only a control URL was given, and keep the
+   * ConnectionManager address it names. The event endpoints come from the same read. Only the
+   * ConnectionManager was dropped before, so a renderer configured by control URL never said which
+   * formats it accepts. A failed read may be tried again.
+   */
+  private describeDevice(): Promise<DlnaEndpointInfo | null> {
+    if (!this.descriptionLookup) {
+      this.descriptionLookup = resolveDlnaEndpoints({ host: this.host, logger: this.log })
+        .then((info) => {
+          if (info?.connectionManagerUrl && !this.connectionManagerUrl) {
+            this.connectionManagerUrl = info.connectionManagerUrl;
+          }
+          if (!info) {
+            this.descriptionLookup = undefined;
+          }
+          return info;
+        })
+        .catch((err: unknown) => {
+          this.descriptionLookup = undefined;
+          throw err;
+        });
+    }
+    return this.descriptionLookup;
   }
 
   private async autoResolveHost(): Promise<string> {
